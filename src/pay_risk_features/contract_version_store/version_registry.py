@@ -274,3 +274,26 @@ class ContractVersionRegistry:
             if start_dt <= target < end_dt:
                 return record
         return None
+
+    def resolve_effective_for_timestamp(self, event_ts: str) -> ContractRecord | None:
+        """Resolve the contract whose half-open window covers event_ts.
+
+        Unlike :meth:`resolve_active_for_timestamp`, this also returns RETIRED
+        contracts so that a late old-contract message arriving after its window has
+        closed is still adapted through the contract that was lawfully effective at
+        its request_ts. DRAFT contracts (never activated, including not-yet-effective
+        future contracts) are always excluded and can therefore never serve a
+        request, including a late old message.
+        """
+        target = parse_iso_timestamp(event_ts)
+        candidates = [
+            record
+            for record in self.list_contracts()
+            if record.status != "DRAFT"
+        ]
+        for record in candidates:
+            start_dt = parse_iso_timestamp(record.effective_start_ts)
+            end_dt = parse_iso_timestamp(record.effective_end_ts)
+            if start_dt <= target < end_dt:
+                return record
+        return None

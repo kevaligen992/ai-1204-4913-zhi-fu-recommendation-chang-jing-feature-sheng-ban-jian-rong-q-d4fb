@@ -1,14 +1,30 @@
-"""Cross-version feature operator mapping with digest-based cache invalidation."""
+"""Cross-version feature operator mapping with digest-based cache invalidation.
+
+Cross-window caching policy (system adjudication):
+- Compiled plans are keyed by the COMPOUND key ``(source_version, target_version)``
+  so concurrent requests that target different schema versions can never overwrite
+  each other's cached operator plan.
+- Within a compound key, the SHA-256 fingerprint binds the plan to the exact
+  contract ``(revision, schema_digest)`` and policy parameters; a contract rule
+  update changes the fingerprint, so the stale plan is evicted immediately on the
+  next lookup (and via explicit :meth:`invalidate` hooks).
+- All mutable cache state is guarded by a re-entrant lock for the threaded API.
+"""
 
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any
 
 from pay_risk_features.contract_version_store.contracts import ContractRecord
 from pay_risk_features.core import canonical_digest
 
 from .contracts import (
+    ADAPT_RESULT_EMPTY,
+    ADAPT_RESULT_OK,
+    ADAPT_RESULT_PARTIAL,
+    ROUTE_MATCH_DECLARED,
     AdaptedFeatureRecord,
     AdapterCacheStats,
     CompiledMappingPlan,
@@ -18,6 +34,10 @@ from .contracts import (
 SUPPORTED_OPS: frozenset[str] = frozenset(
     {"identity", "rename_scale", "derive_ratio", "derive_log1p", "clip"}
 )
+
+CACHE_ACCESS_HIT = "hit"
+CACHE_ACCESS_MISS = "miss"
+CACHE_ACCESS_INVALIDATED = "invalidated"
 
 
 def _try_parse_numeric(
@@ -58,7 +78,13 @@ def _validate_operator_rule(rule: dict[str, Any]) -> dict[str, Any]:
 
 
 class FeatureOperatorMapper:
-    """Compiles and executes cross-version feature mapping plans with  cache hygiene."""
+    """Compiles and executes cross-version feature mapping plans with cache hygiene.
+
+    The plan cache is a compound-keyed map guarded by a lock: two concurrent
+    requests carrying the same source contract but different target versions get
+    independent entries, and a fingerprint mismatch evicts only the stale entry
+    for that exact (source, target) pair.
+    """
 
     def __init__(self, policy: dict[str, Any]) -> None:
         self._policy = dict(policy)
@@ -68,20 +94,23 @@ class FeatureOperatorMapper:
         self._sentinel_tokens = frozenset(
             str(v) for v in self._policy.get("sentinel_string_tokens", ["", "NULL", "null", "NaN", "N/A"])
         )
-        self._plans_by_version: dict[str, CompiledMappingPlan] = {}
+        # Compound key (source_schema_version, target_schema_version) -> plan.
+        self._plans: dict[tuple[str, str], CompiledMappingPlan] = {}
+        self._lock = threading.RLock()
         self._hits = 0
         self._misses = 0
         self._invalidations = 0
 
     def update_policy(self, new_policy: dict[str, Any]) -> None:
         """Update runtime policy so subsequent fingerprint checks invalidate stale plans."""
-        self._policy = dict(new_policy)
-        self._sentinel_numbers = frozenset(
-            float(v) for v in self._policy.get("sentinel_numeric_values", [-999.0, -9999.0, -1.0])
-        )
-        self._sentinel_tokens = frozenset(
-            str(v) for v in self._policy.get("sentinel_string_tokens", ["", "NULL", "null", "NaN", "N/A"])
-        )
+        with self._lock:
+            self._policy = dict(new_policy)
+            self._sentinel_numbers = frozenset(
+                float(v) for v in self._policy.get("sentinel_numeric_values", [-999.0, -9999.0, -1.0])
+            )
+            self._sentinel_tokens = frozenset(
+                str(v) for v in self._policy.get("sentinel_string_tokens", ["", "NULL", "null", "NaN", "N/A"])
+            )
 
     def build_cache_fingerprint(
         self,
@@ -102,46 +131,85 @@ class FeatureOperatorMapper:
             }
         )
 
+    @staticmethod
+    def _cache_key(source_version: str, target_version: str) -> tuple[str, str]:
+        return source_version, target_version
+
     def get_or_compile_plan(
         self,
         source_contract: ContractRecord,
         target_version: str,
-    ) -> CompiledMappingPlan:
-        """Return cached compiled plan only when fingerprint matches; invalidate on drift."""
-        fingerprint = self.build_cache_fingerprint(source_contract, target_version)
-        cached = self._plans_by_version.get(source_contract.schema_version)
-        if cached is not None:
-            if cached.cache_fingerprint == fingerprint:
-                self._hits += 1
-                return cached
-            self._invalidations += 1
-            self._plans_by_version.pop(source_contract.schema_version, None)
+    ) -> tuple[CompiledMappingPlan, str]:
+        """Return cached compiled plan only when fingerprint matches; invalidate on drift.
 
-        self._misses += 1
-        validated_ops = tuple(_validate_operator_rule(rule) for rule in source_contract.mapping_rules)
-        plan = CompiledMappingPlan(
-            source_version=source_contract.schema_version,
-            target_version=target_version,
-            contract_revision=source_contract.revision,
-            cache_fingerprint=fingerprint,
-            operators=validated_ops,
-        )
-        self._plans_by_version[source_contract.schema_version] = plan
-        return plan
+        Returns the plan together with a cache-access label in
+        ``{"hit", "miss", "invalidated"}`` for receipt stamping.
+        """
+        fingerprint = self.build_cache_fingerprint(source_contract, target_version)
+        key = self._cache_key(source_contract.schema_version, target_version)
+        with self._lock:
+            cached = self._plans.get(key)
+            if cached is not None:
+                if cached.cache_fingerprint == fingerprint:
+                    self._hits += 1
+                    return cached, CACHE_ACCESS_HIT
+                # Contract/policy revision moved: evict this entry immediately.
+                self._invalidations += 1
+                self._plans.pop(key, None)
+                cache_access = CACHE_ACCESS_INVALIDATED
+            else:
+                cache_access = CACHE_ACCESS_MISS
+
+            self._misses += 1
+            validated_ops = tuple(_validate_operator_rule(rule) for rule in source_contract.mapping_rules)
+            plan = CompiledMappingPlan(
+                source_version=source_contract.schema_version,
+                target_version=target_version,
+                contract_revision=source_contract.revision,
+                cache_fingerprint=fingerprint,
+                operators=validated_ops,
+            )
+            self._plans[key] = plan
+            return plan, cache_access
+
+    def invalidate_contract(self, schema_version: str) -> int:
+        """Drop every cached plan compiled from one source contract version.
+
+        Called after a contract rule update/revision bump so stale operator plans
+        cannot serve another request. Returns the number of evicted entries.
+        """
+        with self._lock:
+            stale_keys = [key for key in self._plans if key[0] == schema_version]
+            for key in stale_keys:
+                self._plans.pop(key, None)
+                self._invalidations += 1
+            return len(stale_keys)
+
+    def invalidate_all(self) -> int:
+        """Drop the whole plan cache (e.g. policy replacement). Returns evicted count."""
+        with self._lock:
+            evicted = len(self._plans)
+            self._plans.clear()
+            self._invalidations += evicted
+            return evicted
 
     def cache_stats(self) -> AdapterCacheStats:
-        return AdapterCacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            invalidations=self._invalidations,
-            active_entries=len(self._plans_by_version),
-        )
+        with self._lock:
+            return AdapterCacheStats(
+                hits=self._hits,
+                misses=self._misses,
+                invalidations=self._invalidations,
+                active_entries=len(self._plans),
+            )
 
     def apply_plan(
         self,
         event: RawCheckoutEvent,
         source_contract: ContractRecord,
         plan: CompiledMappingPlan,
+        *,
+        route_match_basis: str = ROUTE_MATCH_DECLARED,
+        cache_access: str = CACHE_ACCESS_MISS,
     ) -> AdaptedFeatureRecord:
         mapped: dict[str, Any] = {}
         applied_ops: list[str] = []
@@ -222,6 +290,15 @@ class FeatureOperatorMapper:
                     mapped[target] = round(min(max(val, lo), hi), 10)
                 applied_ops.append(f"clip:{src}->{target}")
 
+        null_fields = tuple(sorted(name for name, value in mapped.items() if value is None))
+        mapped_field_count = len(mapped)
+        if mapped_field_count == 0:
+            adapt_result = ADAPT_RESULT_EMPTY
+        elif null_fields:
+            adapt_result = ADAPT_RESULT_PARTIAL
+        else:
+            adapt_result = ADAPT_RESULT_OK
+
         unmapped = tuple(sorted(k for k in event.payload.keys() if k not in consumed_sources))
         return AdaptedFeatureRecord(
             event_id=event.event_id,
@@ -237,4 +314,13 @@ class FeatureOperatorMapper:
             mapped_features=mapped,
             applied_operators=tuple(applied_ops),
             unmapped_fields=unmapped,
+            contract_revision=source_contract.revision,
+            effective_start_ts=source_contract.effective_start_ts,
+            effective_end_ts=source_contract.effective_end_ts,
+            route_match_basis=route_match_basis,
+            cache_access=cache_access,
+            null_fields=null_fields,
+            null_field_count=len(null_fields),
+            mapped_field_count=mapped_field_count,
+            adapt_result=adapt_result,
         )

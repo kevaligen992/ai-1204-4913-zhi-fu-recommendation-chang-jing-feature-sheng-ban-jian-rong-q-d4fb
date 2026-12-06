@@ -101,6 +101,19 @@ class ContractVersionStoreService:
             raise LookupError(f"No ACTIVE schema contract covers timestamp: {event_ts}")
         return record
 
+    def resolve_effective_contract(self, event_ts: str) -> ContractRecord:
+        """Resolve the contract effective at event_ts across ACTIVE and RETIRED.
+
+        DRAFT/not-yet-effective contracts are excluded. Used for late old-contract
+        messages whose request_ts falls inside a since-closed window.
+        """
+        record = self._registry.resolve_effective_for_timestamp(event_ts)
+        if record is None:
+            raise LookupError(
+                f"No effective schema contract (ACTIVE/RETIRED) covers timestamp: {event_ts}"
+            )
+        return record
+
     def list_contracts(self, status: str | None = None) -> list[ContractRecord]:
         return self._registry.list_contracts(status=status)
 

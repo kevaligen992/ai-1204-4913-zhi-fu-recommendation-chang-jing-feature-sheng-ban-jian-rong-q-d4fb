@@ -31,6 +31,9 @@ core.schema_wal_db
 
 1. **契约激活落盘 (`M1`)**：`contract_version_store` 在 SQLite WAL 表 `schema_contracts` 中以 `[effective_start_ts, effective_end_ts)` 半开区间拦截重叠窗口，并通过 `revision` 乐观锁保护更新，同时生成确定性 `schema_digest`。
 2. **算子适配与缓存失效 (`M2`)**：`feature_schema_adapter` 读取契约记录，使用 `(schema_version, revision, schema_digest, policy_version, sentinel_sets, feature_order)` 的 SHA-256 指纹缓存编译后的算子计划；契约或策略变更时旧缓存立即失效。
+    - **跨窗路由裁定口径**：以报文 `request_ts`（请求诞生时刻）而非到达时刻锚定。报文声明的已发布（`ACTIVE`/`RETIRED`）`schema_version` 权威决定其线格式契约——刚跨窗的迟到旧报文仍按旧契约适配，杜绝新契约把旧字段映射成空值；未声明版本时按 `[effective_start_ts, effective_end_ts)` 半开窗匹配覆盖 `request_ts` 的已发布契约。`DRAFT`/到达前尚未生效的契约对任何请求（含迟到旧报文）一律拒识（`ContractRoutingError`），不参与回退匹配。
+    - **缓存键与并发隔离**：编译计划以 `(source_schema_version, target_schema_version)` 复合键 + 指纹存储并由 `RLock` 保护，并发指向不同目标版本的请求各占独立缓存条目、互不覆盖；同批同版请求仅首次编译、其后全部命中。规则更新使 `revision`/`schema_digest` 变化，下次取用惰性驱逐并可经 `invalidate_contract_cache` 主动失效。
+    - **回执标清**：每条适配回执 `AdaptedFeatureRecord` 显式标注源/目标契约版本、`contract_revision`、生效窗口、路由依据 `route_match_basis`、缓存命中结果 `cache_access`、指纹，以及逐字段空值诊断（`null_fields`/`null_field_count`/`adapt_result`），空值适配不再静默。
 3. **清理与防穿越 (`M3`)**：`sentinel_value_cleaner` 识别 `-999`、`-9999`、`-1`、`"NULL"`、`"NaN"`、空串与负值域异常；当 `feature_as_of_ts` 或 `bill_settle_ts` 超出 `request_ts + max_clock_skew_seconds` 时隔离泄露字段；使用锚点平移单趟 Welford 算法计算稳定方差并保护零方差特征。
 4. **在线 PSI 漂移落盘 (`M4`)**：`psi_shift_detector` 基于基准分箱比例（Laplace 平滑）计算各特征 PSI，结合温度校准置信门限拒识 OOD 特征帧，并将按 `schema_version` 索引的 `drift_degraded` 标志持久化到 SQLite WAL 表 `psi_drift_flags`。
 5. **降级兜底切换 (`M5` & `M6`)**：`tier_fallback_imputer` 查询 `psi_shift_detector` 的持久化降级标志；当降级开启或帧被 OOD 拒识时，跳过易受噪点影响的商户层直接切入类目层/全局基线兜底；`checkout_frame_builder` 在降级/OOD 状态下保守衰减推荐偏好 logit，并保证 `batch=1` 与动态 Padding 拼批严格一致。
